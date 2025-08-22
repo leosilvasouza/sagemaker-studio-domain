@@ -1,0 +1,472 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: This CloudFormation template establishes a secure, fully enclosed Amazon SageMaker Studio environment tailored for workshops or projects requiring stringent security measures. It configures essential networking resources within a Virtual Private Cloud (VPC) to ensure no direct internet access is necessary. The template methodically sets up two private subnets, associated route tables, and multiple VPC endpoints, enabling private connections to critical AWS services. This infrastructure supports seamless, secure operations of the SageMaker Studio domain, catering specifically to scenarios that demand high security and data privacy.
+
+
+Parameters:
+  UserProfileName:
+    Type: String
+    Description: Name of the SSO user responsible for the domain
+    Default: "usersagemaker"
+  DomainName:
+    Type: String
+    Description: The domain name of the Admin Sagemaker Studio instance
+    Default: "HDI-Domain-DEV"
+  S3BucketPrefix:
+    Type: String
+    Description: The prefix for the S3 bucket. Suffix will be -REGION-ACCOUNT_ID
+    Default: "sagemaker"
+  SageMakerVPC:
+    Type: AWS::EC2::VPC::Id
+    Description: Select the VPC where resources will be created
+  SageMakerSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Selecione uma ou mais subnets onde os recursos serão criados
+  # SSOGroupName:
+  #   Type: String
+  #   Description: The name of the SSO group for SageMaker users
+  #   Default: "Sagemaker"
+
+Resources:
+  SageMakerSecurityGroup:
+    Type: 'AWS::EC2::SecurityGroup'
+    Properties:
+      SecurityGroupEgress:
+        - Description: All traffic is allowed outbound
+          IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+      GroupDescription: 'Security Group for SageMaker Studio'
+      VpcId: !Ref SageMakerVPC
+      Tags:
+        - Key: Name
+          Value: studio-security-group
+
+  SageMakerSecurityGroupIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      Description: Self-ingress to enable communication between intances within the same SG
+      IpProtocol: '-1'
+      SourceSecurityGroupId: !Ref SageMakerSecurityGroup
+      GroupId: !Ref SageMakerSecurityGroup
+
+  VPCEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow TLS for VPC Endpoint
+      VpcId: !Ref SageMakerVPC
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-endpoint-security-group  
+
+  S3BucketManagementRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - lambda.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      Path: /
+      ManagedPolicyArns: 
+        -  arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: S3BucketManagementPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketCORS
+                  - s3:PutBucketCORS
+                  - s3:CreateBucket
+                  - s3:ListBucket
+                Resource: !Sub "arn:aws:s3:::${S3BucketPrefix}-${AWS::Region}-${AWS::AccountId}" 
+
+  S3BucketManagementFunction:
+  # checkov:skip=CKV_AWS_117: The template is example model
+  # checkov:skip=CKV_AWS_116: The template is example model
+  # checkov:skip=CKV_AWS_115: The template is example model
+    Type: AWS::Lambda::Function
+    Properties:
+      Handler: index.handler
+      Role: !GetAtt S3BucketManagementRole.Arn
+      Runtime: python3.12
+      Timeout: 30
+      MemorySize: 128
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import botocore
+          import cfnresponse
+          import os
+
+          s3 = boto3.client('s3')
+
+          def handler(event, context):
+              bucket_name = event['ResourceProperties']['BucketName']
+              cors_configuration = {
+                  'CORSRules': [{
+                      'AllowedHeaders': ['*'],
+                      'AllowedMethods': ['POST', 'PUT', 'GET', 'HEAD', 'DELETE'],
+                      'AllowedOrigins': ['https://*.sagemaker.aws'],
+                      'ExposeHeaders': [
+                          'ETag', 'x-amz-delete-marker', 'x-amz-id-2',
+                          'x-amz-request-id', 'x-amz-server-side-encryption',
+                          'x-amz-version-id'
+                      ]
+                  }]
+              }
+
+              try:
+                  # Check if the bucket exists
+                  s3.head_bucket(Bucket=bucket_name)
+                  s3.put_bucket_cors(Bucket=bucket_name, CORSConfiguration=cors_configuration)
+              except botocore.exceptions.ClientError as e:
+                  # If a 404 error occurs, then the bucket does not exist
+                  if e.response['Error']['Code'] == '404':
+                      try:
+                          # Create the bucket
+                          s3.create_bucket(
+                              Bucket=bucket_name,
+                              CreateBucketConfiguration={'LocationConstraint': os.getenv("AWS_REGION")}
+                          )
+                          # Set the CORS configuration
+                          s3.put_bucket_cors(Bucket=bucket_name, CORSConfiguration=cors_configuration)
+                      except botocore.exceptions.ClientError as e:
+                          # If an error occurs during bucket creation or CORS setting, return an error
+                          print(f"Error creating or setting CORS for bucket {bucket_name}: {e}")
+                          cfnresponse.send(event, context, cfnresponse.FAILED, {'Error': str(e)}, bucket_name)
+                          return
+                  else:
+                      # If any other error occurs, return an error
+                      print(f"Error accessing bucket {bucket_name}: {e}")
+                      cfnresponse.send(event, context, cfnresponse.FAILED, {'Error': str(e)}, bucket_name)
+                      return
+              except Exception as e:
+                  # If any other unexpected error occurs, return an error
+                  print(f"Unexpected error: {e}")
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {'Error': str(e)}, bucket_name)
+                  return
+
+              cfnresponse.send(event, context, cfnresponse.SUCCESS, {'BucketName': bucket_name}, bucket_name)
+
+  S3BucketCustomResource:
+    Type: Custom::ManageS3Bucket
+    Properties:
+      ServiceToken: !GetAtt S3BucketManagementFunction.Arn
+      BucketName: !Sub "${S3BucketPrefix}-${AWS::Region}-${AWS::AccountId}"
+#############
+
+  StudioDomain:
+  # checkov:skip=CKV_AWS_187: The template is example model
+    Type: AWS::SageMaker::Domain
+    Properties:
+      AppNetworkAccessType: "VpcOnly"
+      AuthMode: "SSO"
+      DefaultUserSettings: 
+        ExecutionRole: !GetAtt SageMakerExecutionRole.Arn
+        SecurityGroups:
+          - !Ref SageMakerSecurityGroup
+      DomainName: !Ref DomainName
+      DomainSettings:
+        SecurityGroupIds: 
+          - !Ref SageMakerSecurityGroup
+      SubnetIds: !Ref SageMakerSubnets
+      VpcId: !Ref SageMakerVPC
+      # DefaultSpaceSettings:
+      #   ExecutionRole: !GetAtt SageMakerExecutionRole.Arn
+      #   JupyterLabAppSettings:
+      #     AppLifecycleManagement:
+      #       IdleSettings:
+      #         LifecycleManagement: ENABLED
+      #         IdleTimeoutInMinutes: 60
+      #         MinIdleTimeoutInMinutes: 60
+      #         MaxIdleTimeoutInMinutes: 90
+
+
+  UserProfile:
+    Type: AWS::SageMaker::UserProfile
+    Properties:
+      DomainId: !GetAtt StudioDomain.DomainId
+      SingleSignOnUserIdentifier: "UserName"
+      SingleSignOnUserValue: !Ref UserProfileName
+      UserProfileName: "Profile-Access"
+      # UserSettings:
+      #   JupyterLabAppSettings:
+      #     AppLifecycleManagement:
+      #       IdleSettings:
+      #         LifecycleManagement: ENABLED
+      #         IdleTimeoutInMinutes: 300
+      #         MinIdleTimeoutInMinutes: 60
+      #         MaxIdleTimeoutInMinutes: 600  
+
+  # JupyterApp:
+  #   Type: AWS::SageMaker::App
+  #   DependsOn: UserProfile
+  #   Properties: 
+  #     AppName: default
+  #     AppType: KernelGateway
+  #     DomainId: !GetAtt StudioDomain.DomainId
+  #     UserProfileName: "Profile2"
+  #     ResourceSpec: 
+  #       InstanceType:  ml.t3.medium
+  #       SageMakerImageArn: !FindInMap
+  #         - RegionMap
+  #         - !Ref 'AWS::Region'
+  #         - datascience
+
+  # BasicNotebookInstance:
+  #   Type: "AWS::SageMaker::NotebookInstance"
+  #   Properties:
+  #     InstanceType: "ml.t2.large"
+  #     RoleArn: !GetAtt SageMakerExecutionRole.Arn
+
+####
+
+  SageMakerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'AmazonSageMakerExecutionRole-${AWS::StackName}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - sagemaker.amazonaws.com
+                - events.amazonaws.com
+                - bedrock.amazonaws.com
+                - redshift.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      Path: /
+      ManagedPolicyArns:
+        # Canvas-specific policies below
+        - arn:aws:iam::aws:policy/AmazonSageMakerFullAccess
+        - arn:aws:iam::aws:policy/AmazonSageMakerCanvasFullAccess
+        - arn:aws:iam::aws:policy/AmazonSageMakerCanvasDataPrepFullAccess
+        - arn:aws:iam::aws:policy/AmazonSageMakerCanvasAIServicesAccess
+        - arn:aws:iam::aws:policy/AmazonSageMakerCanvasBedrockAccess
+        - arn:aws:iam::aws:policy/service-role/AmazonSageMakerCanvasDirectDeployAccess
+      Policies:
+        - PolicyName: AmazonS3Access
+          PolicyDocument: 
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:GetObjectVersion
+                  - s3:GetBucketCors
+                  - s3:GetBucketLocation
+                  - s3:AbortMultipartUpload
+                Resource:
+                  - arn:aws:s3:::sagemaker-*
+                  - arn:aws:s3:::sagemaker-*/canvas
+                  - arn:aws:s3:::sagemaker-*/canvas/*
+                  - arn:aws:s3:::sagemaker-*/Canvas
+                  - arn:aws:s3:::sagemaker-*/Canvas/*
+                  - arn:aws:s3:::*SageMaker*
+                  - arn:aws:s3:::*Sagemaker*
+                  - arn:aws:s3:::*sagemaker*
+                  - !Sub "arn:aws:s3:::${S3BucketPrefix}-${AWS::Region}-${AWS::AccountId}"
+                  - !Sub "arn:aws:s3:::${S3BucketPrefix}-${AWS::Region}-${AWS::AccountId}/*"
+        - PolicyName: SecurityAndNetworking
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeVpcs
+                  - ec2:DescribeVpcEndpoints
+                  - ec2:DescribeVpcEndpointServices
+                  - ec2:DescribeRouteTables
+                  - kms:ListAliases
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - kms:CreateGrant
+                  - kms:Decrypt
+                  - kms:DescribeKey
+                  - kms:Encrypt
+                  - kms:ReEncrypt*
+                  - kms:GenerateDataKey
+                  - kms:GenerateDataKeyWithoutPlaintext
+                Resource: !Sub "arn:aws:kms:${AWS::Region}:${AWS::AccountId}:key/*"
+        - PolicyName: PutMetricData
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: "*"
+        - PolicyName: SageMakerPermissions
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sagemaker:DescribeApp
+                  - sagemaker:DescribeDomain
+                  - sagemaker:DescribeSpace
+                  - sagemaker:DescribeUserProfile
+                  - sagemaker:ListUserProfiles
+                  - sagemaker:ListApps
+                  - sagemaker:ListDomains
+                  - sagemaker:ListSpaces
+                  - sagemaker:ListTags
+                  - sagemaker:ListUserProfiles
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - sagemaker:CreateApp
+                  - sagemaker:DeleteApp
+                  - sagemaker:CreatePresignedDomainUrl
+                Resource:
+                  #       arn:aws:sagemaker:{Region}:{Account}:app/{DomainId}/{UserProfileName}/{AppType}/{AppName}
+                  - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:app/*/*/Canvas/*"
+                  - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:app/*/*/canvas/*"
+              - Effect: Allow
+                Action:
+                  - sagemaker:AddTags
+                Resource:
+                  - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:*/*"
+  ### SageMaker Canvas Extra Settings
+  LambdaExecutionRole:
+  # checkov:skip=CKV_AWS_111: The template is example model
+  # checkov:skip=CKV_AWS_109: The template is example model
+
+    Type: "AWS::IAM::Role"
+    Properties:
+      RoleName: !Sub 'LambdaExecutionRole-${AWS::StackName}'
+      AssumeRolePolicyDocument:
+        Version: 2012-10-17
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - lambda.amazonaws.com
+            Action:
+              - "sts:AssumeRole"
+      Path: /
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: "SageMakerCanvasExtraSettingsPolicy"
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+              - Effect: Allow
+                Action: "sagemaker:UpdateDomain"
+                Resource: !GetAtt StudioDomain.DomainArn
+              - Effect: Allow
+                Action: "iam:PassRole"
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - 'logs:CreateLogGroup'
+                  - 'logs:CreateLogStream'
+                  - 'logs:PutLogEvents'
+                Resource: '*'  
+  EnableCanvasSettingsLambda:
+  # checkov:skip=CKV_AWS_117: The template is example model
+  # checkov:skip=CKV_AWS_116: The template is example model
+  # checkov:skip=CKV_AWS_115: The template is example model
+    Type: AWS::Lambda::Function
+    DependsOn: StudioDomain
+    Properties:
+      FunctionName: !Sub 'CFEnableSagemakerCanvasSettings-${AWS::StackName}'
+      Code:
+        ZipFile: |
+          # Function: CFEnableSagemakerCanvasSettings
+          # Purpose:  Enables Sagemaker Canvas Settings
+          import json
+          import boto3
+          import cfnresponse
+
+          client = boto3.client('sagemaker')
+
+          def lambda_handler(event, context):
+              response_status = cfnresponse.SUCCESS
+              sagemaker_domain_id = event['ResourceProperties']['SageMakerDomainId']
+              sagemaker_execution_role = event['ResourceProperties']['SageMakerExecutionRoleArn']
+              canvas_bucket_artifacts = event['ResourceProperties']['CanvasBucketName']
+
+              try:
+                if 'RequestType' in event and event['RequestType'] == 'Create':
+                    client.update_domain(
+                        DomainId=sagemaker_domain_id,
+                        DefaultUserSettings={
+                          'CanvasAppSettings': {
+                            'WorkspaceSettings': {'S3ArtifactPath': f's3://{canvas_bucket_artifacts}/'},
+                            'TimeSeriesForecastingSettings': {'Status': 'ENABLED'},
+                            'ModelRegisterSettings': {'Status': 'ENABLED'},
+                            'DirectDeploySettings': {'Status': 'ENABLED'},
+                            'KendraSettings': {'Status': 'DISABLED'}, # Change to ENABLED when you want to use Kendra for RAG
+                            'GenerativeAiSettings': {'AmazonBedrockRoleArn':sagemaker_execution_role},
+                            # Uncomment and modify the below if you need to add OAuth for Salesforce or Snowflake
+                            # 'IdentityProviderOAuthSettings': [
+                            #     {
+                            #         'DataSourceName': 'SalesforceGenie'|'Snowflake',
+                            #         'Status': 'ENABLED'|'DISABLED',
+                            #         'SecretArn': 'string'
+                            #     },
+                            # ],
+                          }
+                        }
+                    )
+                cfnresponse.send(event, context, response_status, {}, '')
+              except Exception as e:
+                cfnresponse.send(event, context, cfnresponse.FAILED, {'Error': str(e)}, context.log_stream_name)
+
+      Description: Enable Sagemaker Canvas Settings
+      Handler: index.lambda_handler
+      MemorySize: 128
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Runtime: python3.12
+      Timeout: 10
+  EnableCanvasSettings:
+    Type: Custom::ResourceForEnablingSageMakerCanvasSettings
+    Properties:
+      ServiceToken: !GetAtt EnableCanvasSettingsLambda.Arn
+      SageMakerDomainId: !GetAtt StudioDomain.DomainId
+      SageMakerExecutionRoleArn: !GetAtt SageMakerExecutionRole.Arn
+      CanvasBucketName: !Sub "${S3BucketPrefix}-${AWS::Region}-${AWS::AccountId}"
+
+
+
+# Outputs:
+
+
+#   StudioDomainArn:
+#     Description: "The ARN of the SageMaker Studio Domain"
+#     Value: !GetAtt StudioDomain.DomainArn
+#     Export:
+#       Name: SageMakerDomainArn
+
+#   SageMakerDomainID:
+#     Value: !GetAtt StudioDomain.DomainId
+#     Description: SageMaker Domain ID
+#     Export:
+#       Name: SageMakerDomainId
+
+  
+#   SageMakerExecutionRoleName:
+#     Value: !Ref SageMakerExecutionRole
+#     Description: Name of the SageMaker Execution Role used by SageMaker
+#     Export:
+#       Name: SageMakerExecutionRoleName

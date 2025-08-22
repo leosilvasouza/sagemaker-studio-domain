@@ -1,0 +1,38 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Parameters:
+
+  ECRRepoName:
+    Type: String
+    Description: ECR Repository name
+    Default: "ecrsagemaker-custom"
+    
+Resources:
+  ECRRepository:
+  # checkov:skip=CKV_AWS_136: The template is example model
+  # checkov:skip=CKV_AWS_163: Scanning On push is enabled
+    Type: AWS::ECR::Repository
+    Properties: 
+      RepositoryName: !Ref ECRRepoName
+      ImageTagMutability: "IMMUTABLE"
+      ImageScanningConfiguration:
+        scanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Expire untagged images older than 30 days",
+                "selection": {
+                  "tagStatus": "untagged",
+                  "countType": "sinceImagePushed",
+                  "countUnit": "days",
+                  "countNumber": 30
+                },
+                "action": {
+                  "type": "expire"
+                }
+              }
+            ]
+          }

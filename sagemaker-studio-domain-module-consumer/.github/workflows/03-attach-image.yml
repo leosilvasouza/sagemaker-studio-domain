@@ -1,0 +1,259 @@
+# Pipeline para deploy e anexo da imagem no sagemaker domain
+name: '03-attach-image'
+
+on:
+  workflow_dispatch:
+  # push:
+  #   branches:
+  #     - "main"
+  #     - "develop"
+  #     - "features/**"
+  # pull_request:
+
+env:
+  DOMAIN_ID: "d-28esqeugpkek" # Precisa ter o domínio criado primeiro via terraform
+  ECR_IMAGE_URI: "654654523402.dkr.ecr.sa-east-1.amazonaws.com/hdi-datalaker:latest"
+  ROLE_ARN: "arn:aws:iam::654654523402:role/service-role/AmazonSageMaker-ExecutionRole-20250210T165841"
+  IMAGE_NAME: "hdiCustomImageV2"
+  IMAGE_CONFIG_NAME: "sagemakerhdi"
+  IMAGE_VERSION: 1
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  attach-ecr-image:
+    name: 'Attach e Criação de Imagem Customizada ao SageMaker Custom Domain'
+    runs-on: gft-hosted
+    steps:
+      - name: Instalar Docker and Python
+        run: |
+          if ! command -v docker &> /dev/null; then
+            echo "Instalando Docker..."
+            sudo apt-get update && sudo apt-get install -y docker.io python3 python3-pip
+            sudo systemctl enable docker
+            sudo systemctl start docker
+          fi
+          
+      - name: Configurar Permissões para Docker
+        run: |
+          sudo usermod -aG docker $USER
+          newgrp docker
+
+      - name: Checkout do Código
+        uses: actions/checkout@v4
+
+      - name: Esperar liberação do lock do apt
+        run: |
+          start_time=$(date +%s)
+          wait_time=60
+          lock_file="/var/lib/apt/lists/lock"
+      
+          echo "Aguardando liberação do lock do apt ($lock_file)..."
+          
+          while sudo fuser "$lock_file" >/dev/null 2>&1; do
+            current_time=$(date +%s)
+            elapsed_time=$((current_time - start_time))
+      
+            if [ "$elapsed_time" -ge "$wait_time" ]; then
+              echo "Tempo excedido ($wait_time segundos). Removendo lock forçadamente..."
+              sudo rm -f "$lock_file"
+              break
+            fi
+      
+            echo "Lock ainda presente. Aguardando..."
+            sleep 5
+          done
+      
+          echo "Atualizando pacotes e instalando python3-venv."
+          sudo apt-get update
+          sudo apt-get install -y python3-venv
+
+      - name: Setup Python virtual environment
+        run: |
+          python3 -m venv venv
+          source venv/bin/activate
+          
+      - name: Instalando Boto3
+        run: |
+          source venv/bin/activate
+          pip install --upgrade pip
+          pip install boto3
+
+      - name: Configurar e Criar Imagem Customizada no SageMaker Custom Domain
+        run: |
+          python3 <<EOF
+          import boto3, time
+
+          CONFIG = {
+              'domain_id': "${{ env.DOMAIN_ID }}",
+              'ecr_image_uri': "${{ env.ECR_IMAGE_URI }}",
+              'role_arn': "${{ env.ROLE_ARN }}",
+              'image_name': "${{ env.IMAGE_NAME }}",
+              'image_config_name': "${{ env.IMAGE_CONFIG_NAME }}",
+              'image_version': int("${{ env.IMAGE_VERSION }}"),
+              'max_attempts': 60,
+              'sleep_time': 10,
+              'mount_path': '/home/sagemaker-user',
+              'default_uid': 1000,
+              'default_gid': 100
+          }
+
+          sagemaker_client = boto3.client("sagemaker")
+
+          def wait_for_image_status(image_name, desired_status="CREATED"):
+              attempt = 0
+              while attempt < CONFIG['max_attempts']:
+                  try:
+                      response = sagemaker_client.describe_image(ImageName=image_name)
+                      status = response.get('ImageStatus')
+                      print(f"Image status: {status}")
+                      if status == desired_status:
+                          return True
+                      elif status == "FAILED":
+                          print(f"Image creation failed: {response.get('FailureReason')}")
+                          return False
+                  except Exception as e:
+                      print(f"Error checking image status: {e}")
+                      return False
+                  attempt += 1
+                  time.sleep(CONFIG['sleep_time'])
+              return False
+
+          def create_sagemaker_image():
+              try:
+                  try:
+                      sagemaker_client.describe_image(ImageName=CONFIG['image_name'])
+                      print("Image already exists, deleting...")
+                      sagemaker_client.delete_image(ImageName=CONFIG['image_name'], DeleteArtifacts=True)
+                      time.sleep(CONFIG['sleep_time'])
+                  except:
+                      print("Image doesn't exist, proceeding with creation")
+
+                  response = sagemaker_client.create_image(
+                      ImageName=CONFIG['image_name'],
+                      RoleArn=CONFIG['role_arn']
+                  )
+                  print("Image created:", response)
+                  
+                  return wait_for_image_status(CONFIG['image_name'], "CREATED")
+              except Exception as e:
+                  print("Error creating image:", e)
+                  return False
+
+          def create_image_version(ecr_image_uri):
+              try:
+                  response = sagemaker_client.create_image_version(
+                      ImageName=CONFIG['image_name'],
+                      BaseImage=ecr_image_uri
+                  )
+                  print("Image version creation initiated:", response)
+                  
+                  attempt = 0
+                  while attempt < CONFIG['max_attempts']:
+                      try:
+                          response = sagemaker_client.describe_image_version(
+                              ImageName=CONFIG['image_name'],
+                              Version=CONFIG['image_version']
+                          )
+                          status = response.get('ImageVersionStatus')
+                          print(f"Image version status: {status}")
+                          if status == "CREATED":
+                              return True
+                          elif status == "FAILED":
+                              print(f"Image version creation failed: {response.get('FailureReason')}")
+                              return False
+                      except Exception as e:
+                          print(f"Error checking image version status: {e}")
+                      attempt += 1
+                      time.sleep(CONFIG['sleep_time'])
+                  return False
+              except Exception as e:
+                  print("Error creating image version:", e)
+                  return False
+
+          def create_app_image_config():
+              try:
+                  try:
+                      sagemaker_client.describe_app_image_config(AppImageConfigName=CONFIG['image_config_name'])
+                      print("App image config already exists, deleting...")
+                      sagemaker_client.delete_app_image_config(AppImageConfigName=CONFIG['image_config_name'])
+                      time.sleep(CONFIG['sleep_time'])
+                  except:
+                      print("App image config doesn't exist, proceeding with creation")
+          
+                  response = sagemaker_client.create_app_image_config(
+                      AppImageConfigName=CONFIG['image_config_name'],
+                      JupyterLabAppImageConfig={
+                          'FileSystemConfig': {
+                              'MountPath': CONFIG['mount_path'],
+                              'DefaultUid': CONFIG['default_uid'],
+                              'DefaultGid': CONFIG['default_gid']
+                          },
+                          'ContainerConfig': {
+                              'ContainerArguments': [
+                                  'jupyter',
+                                  'lab',
+                                  '--LabApp.token=',
+                                  '--no-browser'
+                              ],
+                              'ContainerEntrypoint': [
+                                  '/usr/local/bin/jupyter-lab'
+                              ],
+                              'ContainerEnvironmentVariables': {
+                                  'JUPYTER_ENABLE_LAB': 'yes'
+                              }
+                          }
+                      }
+                  )
+                  print("App image config created:", response)
+                  return True
+              except Exception as e:
+                  print("Error creating app image config:", e)
+                  return False
+
+
+
+          def update_sagemaker_domain(domain_id):
+              try:
+                  response = sagemaker_client.update_domain(
+                      DomainId=domain_id,
+                      DefaultUserSettings={
+                          "ExecutionRole": CONFIG['role_arn'],
+                          "JupyterLabAppSettings": {
+                              "CustomImages": [
+                                  {
+                                      "ImageName": CONFIG['image_name'],
+                                      "ImageVersionNumber": CONFIG['image_version'],
+                                      "AppImageConfigName": CONFIG['image_config_name']
+                                  }
+                              ]
+                          }
+                      }
+                  )
+                  print("Domain updated:", response)
+                  return True
+              except Exception as e:
+                  print("Error updating domain:", e)
+                  return False
+
+          if create_sagemaker_image():
+              print("Step 1: SageMaker Image created successfully")
+              time.sleep(CONFIG['sleep_time'])
+              
+              if create_image_version(CONFIG['ecr_image_uri']):
+                  print("Step 2: Image version created successfully")
+                  time.sleep(CONFIG['sleep_time'])
+                  
+                  if create_app_image_config():
+                      print("Step 3: App image config created successfully")
+                      time.sleep(CONFIG['sleep_time'])
+                      
+                      if update_sagemaker_domain(CONFIG['domain_id']):
+                          print("Step 4: Domain updated successfully")
+                          print("Process completed successfully!")
+                          print("The custom image should now be available in your SageMaker Domain")
+
+
+          EOF
